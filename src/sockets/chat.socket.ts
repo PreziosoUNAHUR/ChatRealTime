@@ -1,5 +1,6 @@
 import { Server, Socket } from 'socket.io';
 import { prisma } from '../lib/prisma';
+import { logger, type Logger } from '../lib/logger';
 import { authorizeRoomAccess } from '../services/room-auth.service';
 import {
   formatSocketZodError,
@@ -16,6 +17,14 @@ export interface ChatHandlerOptions {
 }
 
 const DEFAULT_SEND_COOLDOWN_MS = 1000;
+
+const getSocketLogger = (socket: Socket): Logger =>
+  (socket.data.log as Logger | undefined) ??
+  logger.child({
+    correlationId: socket.data.correlationId,
+    socketId: socket.id,
+    userId: socket.data.userId,
+  });
 
 const extractPayloadAndAck = (
   arg1: unknown,
@@ -54,6 +63,7 @@ export const registerChatHandlers = (
   options: ChatHandlerOptions = {},
 ): void => {
   const cooldownMs = options.cooldownMs ?? DEFAULT_SEND_COOLDOWN_MS;
+  const log = getSocketLogger(socket);
 
   socket.on('joinRoom', async (rawArg1: unknown, rawArg2?: unknown) => {
     const { payload, ack } = extractPayloadAndAck(rawArg1, rawArg2);
@@ -61,13 +71,16 @@ export const registerChatHandlers = (
     try {
       const parsed = roomTargetSchema.safeParse(payload);
       if (!parsed.success) {
-        respondError(socket, ack, formatSocketZodError(parsed.error));
+        const errPayload = formatSocketZodError(parsed.error);
+        log.warn('joinRoom rejected: validation error', { details: errPayload.details });
+        respondError(socket, ack, errPayload);
         return;
       }
 
-      const userId = typeof socket.data.userId === 'string'
-        ? socket.data.userId
-        : (socket.data.user?.id as string | undefined);
+      const userId =
+        typeof socket.data.userId === 'string'
+          ? socket.data.userId
+          : (socket.data.user?.id as string | undefined);
 
       if (!userId) {
         respondError(socket, ack, {
@@ -81,6 +94,7 @@ export const registerChatHandlers = (
       const access = await authorizeRoomAccess(userId, roomId);
 
       if (!access.authorized) {
+        log.warn('joinRoom rejected: unauthorized', { roomId, reason: access.reason });
         respondError(
           socket,
           ack,
@@ -92,8 +106,10 @@ export const registerChatHandlers = (
       }
 
       await socket.join(roomId);
+      log.debug('Socket joined room', { roomId });
       sendAck(ack, { ok: true, data: { roomId } });
-    } catch {
+    } catch (error) {
+      log.error('joinRoom unexpected error', { error });
       respondError(socket, ack, {
         code: 'INTERNAL_ERROR',
         message: 'Failed to join room',
@@ -113,8 +129,10 @@ export const registerChatHandlers = (
 
       const { roomId } = parsed.data;
       await socket.leave(roomId);
+      log.debug('Socket left room', { roomId });
       sendAck(ack, { ok: true, data: { roomId } });
-    } catch {
+    } catch (error) {
+      log.error('leaveRoom unexpected error', { error });
       respondError(socket, ack, {
         code: 'INTERNAL_ERROR',
         message: 'Failed to leave room',
@@ -128,13 +146,16 @@ export const registerChatHandlers = (
     try {
       const parsed = sendMessageSchema.safeParse(payload);
       if (!parsed.success) {
-        respondError(socket, ack, formatSocketZodError(parsed.error));
+        const errPayload = formatSocketZodError(parsed.error);
+        log.warn('sendMessage rejected: validation error', { details: errPayload.details });
+        respondError(socket, ack, errPayload);
         return;
       }
 
-      const userId = typeof socket.data.userId === 'string'
-        ? socket.data.userId
-        : (socket.data.user?.id as string | undefined);
+      const userId =
+        typeof socket.data.userId === 'string'
+          ? socket.data.userId
+          : (socket.data.user?.id as string | undefined);
 
       if (!userId) {
         respondError(socket, ack, {
@@ -148,12 +169,16 @@ export const registerChatHandlers = (
       const access = await authorizeRoomAccess(userId, roomId);
 
       if (!access.authorized) {
+        log.warn('sendMessage rejected: unauthorized', { roomId, reason: access.reason });
         respondError(
           socket,
           ack,
           access.reason === 'ROOM_NOT_FOUND'
             ? { code: 'NOT_FOUND', message: 'Room not found' }
-            : { code: 'FORBIDDEN', message: 'You are not authorized to send messages to this room' },
+            : {
+                code: 'FORBIDDEN',
+                message: 'You are not authorized to send messages to this room',
+              },
         );
         return;
       }
@@ -182,8 +207,10 @@ export const registerChatHandlers = (
       });
 
       io.to(roomId).emit('newMessage', message);
+      log.debug('Message persisted and broadcast', { roomId, messageId: message.id });
       sendAck(ack, { ok: true, data: { message } });
-    } catch {
+    } catch (error) {
+      log.error('sendMessage unexpected error', { error });
       respondError(socket, ack, {
         code: 'INTERNAL_ERROR',
         message: 'Error sending message',
@@ -201,9 +228,10 @@ export const registerChatHandlers = (
         return;
       }
 
-      const userId = typeof socket.data.userId === 'string'
-        ? socket.data.userId
-        : (socket.data.user?.id as string | undefined);
+      const userId =
+        typeof socket.data.userId === 'string'
+          ? socket.data.userId
+          : (socket.data.user?.id as string | undefined);
 
       if (!userId) {
         respondError(socket, ack, {
@@ -229,7 +257,8 @@ export const registerChatHandlers = (
 
       socket.to(roomId).emit('userTyping', { roomId, userId, isTyping });
       sendAck(ack, { ok: true });
-    } catch {
+    } catch (error) {
+      log.error('typing unexpected error', { error });
       respondError(socket, ack, {
         code: 'INTERNAL_ERROR',
         message: 'Failed to process typing event',

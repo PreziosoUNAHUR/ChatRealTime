@@ -6,6 +6,7 @@ import {
   getRooms,
   removeRoomMember,
 } from '../controllers/room.controller';
+import { getRoomMessages } from '../controllers/message.controller';
 import { verifyToken } from '../middlewares/auth.middleware';
 import { createLimiter } from '../middlewares/rate-limit.middleware';
 
@@ -25,9 +26,10 @@ export const createRoomRouter = (options: RoomRouterOptions = {}): Router => {
 
   roomRouter.get('/', verifyToken, getRooms);
   roomRouter.post('/', verifyToken, createRoomLimiter, createRoom);
-  roomRouter.delete('/:id', verifyToken, deleteRoom);
+  roomRouter.get('/:roomId/messages', verifyToken, getRoomMessages);
   roomRouter.post('/:roomId/members', verifyToken, addRoomMember);
   roomRouter.delete('/:roomId/members/:userId', verifyToken, removeRoomMember);
+  roomRouter.delete('/:id', verifyToken, deleteRoom);
 
   return roomRouter;
 };

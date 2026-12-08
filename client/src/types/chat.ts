@@ -43,3 +43,12 @@ export interface SendMessagePayload {
   roomId: string;
   content: string;
 }
+
+export interface RoomMessagesResponse {
+  messages: ChatMessage[];
+  pagination: {
+    limit: number;
+    hasMore: boolean;
+    nextCursor: string | null;
+  };
+}

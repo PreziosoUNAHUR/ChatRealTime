@@ -1,7 +1,8 @@
-import { Request, Response } from 'express';
+import { NextFunction, Request, Response } from 'express';
 import { Prisma, Role, RoomMemberRole } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma';
+import { HttpError } from '../lib/http-error';
 
 const uuidSchema = z.string().trim().uuid('Invalid UUID format');
 
@@ -17,48 +18,44 @@ const createRoomSchema = z.strictObject({
 
 const addMemberSchema = z.strictObject({
   userId: uuidSchema,
-  role: z.enum([RoomMemberRole.OWNER, RoomMemberRole.MEMBER]).optional().default(RoomMemberRole.MEMBER),
+  role: z
+    .enum([RoomMemberRole.OWNER, RoomMemberRole.MEMBER])
+    .optional()
+    .default(RoomMemberRole.MEMBER),
 });
 
 const readParam = (value: string | string[] | undefined): string =>
   Array.isArray(value) ? (value[0] ?? '') : (value ?? '');
 
-const formatValidationError = (
-  error: z.ZodError,
-): { message: string; errors: Array<{ field: string; message: string }> } => ({
-  message: error.issues[0]?.message ?? 'Invalid request payload',
-  errors: error.issues.map((issue) => ({
-    field: issue.path.join('.'),
-    message: issue.message,
-  })),
-});
+export const createRoom = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (req.user?.role !== Role.ADMIN) {
+      throw new HttpError(403, 'FORBIDDEN', 'Only administrators can create rooms');
+    }
 
-export const createRoom = async (req: Request, res: Response): Promise<void> => {
-  if (req.user?.role !== Role.ADMIN) {
-    res.status(403).json({ message: 'Only administrators can create rooms' });
-    return;
-  }
+    const parsed = createRoomSchema.safeParse(req.body);
+    if (!parsed.success) {
+      next(parsed.error);
+      return;
+    }
 
-  const parsed = createRoomSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json(formatValidationError(parsed.error));
-    return;
-  }
+    const { name, isPrivate, memberIds } = parsed.data;
+    const creatorId = req.user.id;
 
-  const { name, isPrivate, memberIds } = parsed.data;
-  const creatorId = req.user.id;
-
-  const uniqueMembers = new Map<string, RoomMemberRole>();
-  if (isPrivate) {
-    uniqueMembers.set(creatorId, RoomMemberRole.OWNER);
-    for (const memberId of memberIds ?? []) {
-      if (!uniqueMembers.has(memberId)) {
-        uniqueMembers.set(memberId, RoomMemberRole.MEMBER);
+    const uniqueMembers = new Map<string, RoomMemberRole>();
+    if (isPrivate) {
+      uniqueMembers.set(creatorId, RoomMemberRole.OWNER);
+      for (const memberId of memberIds ?? []) {
+        if (!uniqueMembers.has(memberId)) {
+          uniqueMembers.set(memberId, RoomMemberRole.MEMBER);
+        }
       }
     }
-  }
 
-  try {
     const room = await prisma.room.create({
       data: {
         name,
@@ -82,38 +79,37 @@ export const createRoom = async (req: Request, res: Response): Promise<void> => 
       },
     });
 
+    req.log?.info('Room created', { roomId: room.id, isPrivate: room.isPrivate });
     res.status(201).json({ room });
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError) {
       if (error.code === 'P2002') {
-        res.status(409).json({ message: 'Room already exists' });
+        next(new HttpError(409, 'ROOM_EXISTS', 'Room already exists'));
         return;
       }
       if (error.code === 'P2003') {
-        res.status(400).json({ message: 'One or more memberIds do not exist' });
+        next(new HttpError(400, 'INVALID_MEMBER', 'One or more memberIds do not exist'));
         return;
       }
     }
-
-    console.error('createRoom error:', error);
-    res.status(500).json({ message: 'Internal server error' });
+    next(error);
   }
 };
 
-export const getRooms = async (req: Request, res: Response): Promise<void> => {
-  const userId = req.user?.id;
-  if (!userId) {
-    res.status(401).json({ message: 'Authentication required' });
-    return;
-  }
-
+export const getRooms = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
   try {
+    const userId = req.user?.id;
+    if (!userId) {
+      throw new HttpError(401, 'UNAUTHORIZED', 'Authentication required');
+    }
+
     const rooms = await prisma.room.findMany({
       where: {
-        OR: [
-          { isPrivate: false },
-          { memberships: { some: { userId } } },
-        ],
+        OR: [{ isPrivate: false }, { memberships: { some: { userId } } }],
       },
       select: {
         id: true,
@@ -126,65 +122,69 @@ export const getRooms = async (req: Request, res: Response): Promise<void> => {
 
     res.status(200).json({ rooms });
   } catch (error) {
-    console.error('getRooms error:', error);
-    res.status(500).json({ message: 'Internal server error' });
+    next(error);
   }
 };
 
-export const deleteRoom = async (req: Request, res: Response): Promise<void> => {
-  if (req.user?.role !== Role.ADMIN) {
-    res.status(403).json({ message: 'Only administrators can delete rooms' });
-    return;
-  }
-
-  const parsedId = uuidSchema.safeParse(readParam(req.params.id));
-  if (!parsedId.success) {
-    res.status(400).json({ message: 'Invalid room ID format' });
-    return;
-  }
-
-  const roomId = parsedId.data;
-
+export const deleteRoom = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
   try {
+    if (req.user?.role !== Role.ADMIN) {
+      throw new HttpError(403, 'FORBIDDEN', 'Only administrators can delete rooms');
+    }
+
+    const parsedId = uuidSchema.safeParse(readParam(req.params.id));
+    if (!parsedId.success) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid room ID format');
+    }
+
+    const roomId = parsedId.data;
+
     await prisma.$transaction([
       prisma.message.deleteMany({ where: { roomId } }),
       prisma.roomMember.deleteMany({ where: { roomId } }),
       prisma.room.delete({ where: { id: roomId } }),
     ]);
+
+    req.log?.info('Room deleted', { roomId });
     res.status(204).send();
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
-      res.status(404).json({ message: 'Room not found' });
+      next(new HttpError(404, 'NOT_FOUND', 'Room not found'));
       return;
     }
-    console.error('deleteRoom error:', error);
-    res.status(500).json({ message: 'Internal server error' });
+    next(error);
   }
 };
 
-export const addRoomMember = async (req: Request, res: Response): Promise<void> => {
-  const requester = req.user;
-  if (!requester) {
-    res.status(401).json({ message: 'Authentication required' });
-    return;
-  }
-
-  const parsedRoomId = uuidSchema.safeParse(readParam(req.params.roomId));
-  if (!parsedRoomId.success) {
-    res.status(400).json({ message: 'Invalid room ID format' });
-    return;
-  }
-
-  const parsedBody = addMemberSchema.safeParse(req.body);
-  if (!parsedBody.success) {
-    res.status(400).json(formatValidationError(parsedBody.error));
-    return;
-  }
-
-  const roomId = parsedRoomId.data;
-  const { userId, role } = parsedBody.data;
-
+export const addRoomMember = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
   try {
+    const requester = req.user;
+    if (!requester) {
+      throw new HttpError(401, 'UNAUTHORIZED', 'Authentication required');
+    }
+
+    const parsedRoomId = uuidSchema.safeParse(readParam(req.params.roomId));
+    if (!parsedRoomId.success) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid room ID format');
+    }
+
+    const parsedBody = addMemberSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      next(parsedBody.error);
+      return;
+    }
+
+    const roomId = parsedRoomId.data;
+    const { userId, role } = parsedBody.data;
+
     const room = await prisma.room.findUnique({
       where: { id: roomId },
       select: {
@@ -198,14 +198,16 @@ export const addRoomMember = async (req: Request, res: Response): Promise<void> 
     });
 
     if (!room) {
-      res.status(404).json({ message: 'Room not found' });
-      return;
+      throw new HttpError(404, 'NOT_FOUND', 'Room not found');
     }
 
     const isOwner = room.memberships[0]?.role === RoomMemberRole.OWNER;
     if (requester.role !== Role.ADMIN && !isOwner) {
-      res.status(403).json({ message: 'Only administrators or room owners can manage members' });
-      return;
+      throw new HttpError(
+        403,
+        'FORBIDDEN',
+        'Only administrators or room owners can manage members',
+      );
     }
 
     const member = await prisma.roomMember.upsert({
@@ -215,36 +217,38 @@ export const addRoomMember = async (req: Request, res: Response): Promise<void> 
       select: { id: true, roomId: true, userId: true, role: true, joinedAt: true },
     });
 
+    req.log?.info('Room member added', { roomId, targetUserId: userId, role });
     res.status(201).json({ member });
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') {
-      res.status(404).json({ message: 'User not found' });
+      next(new HttpError(404, 'USER_NOT_FOUND', 'User not found'));
       return;
     }
-    console.error('addRoomMember error:', error);
-    res.status(500).json({ message: 'Internal server error' });
+    next(error);
   }
 };
 
-export const removeRoomMember = async (req: Request, res: Response): Promise<void> => {
-  const requester = req.user;
-  if (!requester) {
-    res.status(401).json({ message: 'Authentication required' });
-    return;
-  }
-
-  const parsedRoomId = uuidSchema.safeParse(readParam(req.params.roomId));
-  const parsedUserId = uuidSchema.safeParse(readParam(req.params.userId));
-
-  if (!parsedRoomId.success || !parsedUserId.success) {
-    res.status(400).json({ message: 'Invalid room ID or user ID format' });
-    return;
-  }
-
-  const roomId = parsedRoomId.data;
-  const targetUserId = parsedUserId.data;
-
+export const removeRoomMember = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
   try {
+    const requester = req.user;
+    if (!requester) {
+      throw new HttpError(401, 'UNAUTHORIZED', 'Authentication required');
+    }
+
+    const parsedRoomId = uuidSchema.safeParse(readParam(req.params.roomId));
+    const parsedUserId = uuidSchema.safeParse(readParam(req.params.userId));
+
+    if (!parsedRoomId.success || !parsedUserId.success) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid room ID or user ID format');
+    }
+
+    const roomId = parsedRoomId.data;
+    const targetUserId = parsedUserId.data;
+
     const room = await prisma.room.findUnique({
       where: { id: roomId },
       select: {
@@ -258,27 +262,29 @@ export const removeRoomMember = async (req: Request, res: Response): Promise<voi
     });
 
     if (!room) {
-      res.status(404).json({ message: 'Room not found' });
-      return;
+      throw new HttpError(404, 'NOT_FOUND', 'Room not found');
     }
 
     const isOwner = room.memberships[0]?.role === RoomMemberRole.OWNER;
     if (requester.role !== Role.ADMIN && !isOwner) {
-      res.status(403).json({ message: 'Only administrators or room owners can manage members' });
-      return;
+      throw new HttpError(
+        403,
+        'FORBIDDEN',
+        'Only administrators or room owners can manage members',
+      );
     }
 
     await prisma.roomMember.delete({
       where: { roomId_userId: { roomId, userId: targetUserId } },
     });
 
+    req.log?.info('Room member removed', { roomId, targetUserId });
     res.status(204).send();
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
-      res.status(404).json({ message: 'Membership not found' });
+      next(new HttpError(404, 'NOT_FOUND', 'Membership not found'));
       return;
     }
-    console.error('removeRoomMember error:', error);
-    res.status(500).json({ message: 'Internal server error' });
+    next(error);
   }
 };

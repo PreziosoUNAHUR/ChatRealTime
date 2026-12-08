@@ -13,6 +13,7 @@ import type {
   ChatMessage,
   CreateRoomResponse,
   Room,
+  RoomMessagesResponse,
   RoomsResponse,
   SendMessagePayload,
 } from '../types/chat';
@@ -101,6 +102,9 @@ export function ChatWindow() {
 
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [rooms, setRooms] = useState<Room[]>([]);
   const [roomsLoading, setRoomsLoading] = useState(true);
   const [roomsError, setRoomsError] = useState<string | null>(null);
@@ -254,23 +258,69 @@ export function ChatWindow() {
     [],
   );
 
-  const handleSelectRoom = useCallback((room: Room) => {
-    if (joinedRoomRef.current === room.id) return;
+  const loadRoomHistory = useCallback(
+    async (roomId: string, cursor?: string | null) => {
+      setHistoryLoading(true);
+      try {
+        const params: Record<string, string | number> = { limit: 50 };
+        if (cursor) params.cursor = cursor;
 
-    const socket = socketRef.current;
-    joinedRoomRef.current = room.id;
-    setActiveRoom(room);
-    useChatStore.getState().setActiveRoom(room.id, room.name);
-    setMessages([]);
-    setDraft('');
-    setError(null);
-    useChatStore.getState().clearUnread(room.id);
+        const { data } = await api.get<RoomMessagesResponse>(
+          `/rooms/${roomId}/messages`,
+          { params },
+        );
 
-    // Se mantiene la unión a las demás salas para contar no leídos.
-    if (socket?.connected) {
-      socket.emit('joinRoom', room.id);
-    }
-  }, []);
+        if (joinedRoomRef.current !== roomId) return;
+
+        setHasMoreHistory(data.pagination.hasMore);
+        setNextCursor(data.pagination.nextCursor);
+        setMessages((previous) => {
+          if (!cursor) return data.messages;
+          const existingIds = new Set(previous.map((item) => item.id));
+          const older = data.messages.filter((item) => !existingIds.has(item.id));
+          return [...older, ...previous];
+        });
+      } catch (historyError) {
+        if (joinedRoomRef.current !== roomId) return;
+        setError(
+          describeApiError(
+            historyError,
+            'No se pudo cargar el historial de mensajes.',
+          ),
+        );
+      } finally {
+        if (joinedRoomRef.current === roomId) {
+          setHistoryLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const handleSelectRoom = useCallback(
+    (room: Room) => {
+      if (joinedRoomRef.current === room.id) return;
+
+      const socket = socketRef.current;
+      joinedRoomRef.current = room.id;
+      setActiveRoom(room);
+      useChatStore.getState().setActiveRoom(room.id, room.name);
+      setMessages([]);
+      setHasMoreHistory(false);
+      setNextCursor(null);
+      setDraft('');
+      setError(null);
+      useChatStore.getState().clearUnread(room.id);
+
+      // Se mantiene la unión a las demás salas para contar no leídos.
+      if (socket?.connected) {
+        socket.emit('joinRoom', room.id);
+      }
+
+      void loadRoomHistory(room.id);
+    },
+    [loadRoomHistory],
+  );
 
   const handleLeaveRoom = () => {
     const socket = socketRef.current;
@@ -283,6 +333,8 @@ export function ChatWindow() {
     setActiveRoom(null);
     useChatStore.getState().setActiveRoom(null);
     setMessages([]);
+    setHasMoreHistory(false);
+    setNextCursor(null);
     setDraft('');
     setError(null);
   };
@@ -519,39 +571,58 @@ export function ChatWindow() {
                     <div className="chat-empty">
                       <MsnLogo size={64} />
                       <p>
-                        Todavía no hay mensajes. ¡Escribe el primero!
+                        {historyLoading
+                          ? 'Cargando historial…'
+                          : 'Todavía no hay mensajes. ¡Escribe el primero!'}
                       </p>
                     </div>
                   ) : (
-                    messages.map((message) => {
-                      const isOwn = message.userId === user?.id;
-                      const author = authorOf(message);
-
-                      return (
-                        <article
-                          key={message.id}
-                          className={`message${isOwn ? ' message--own' : ''}`}
-                        >
-                          <div
-                            className="message__avatar"
-                            aria-hidden="true"
+                    <>
+                      {hasMoreHistory && activeRoom && (
+                        <div style={{ textAlign: 'center', marginBottom: '8px' }}>
+                          <button
+                            type="button"
+                            disabled={historyLoading}
+                            onClick={() =>
+                              void loadRoomHistory(activeRoom.id, nextCursor)
+                            }
                           >
-                            {initials(author)}
-                          </div>
-                          <div className="message__body">
-                            <div className="message__meta">
-                              <span className="message__author">
-                                {author}
-                              </span>
-                              <time dateTime={message.createdAt}>
-                                {formatTime(message.createdAt)}
-                              </time>
+                            {historyLoading
+                              ? 'Cargando…'
+                              : 'Cargar mensajes anteriores'}
+                          </button>
+                        </div>
+                      )}
+                      {messages.map((message) => {
+                        const isOwn = message.userId === user?.id;
+                        const author = authorOf(message);
+
+                        return (
+                          <article
+                            key={message.id}
+                            className={`message${isOwn ? ' message--own' : ''}`}
+                          >
+                            <div
+                              className="message__avatar"
+                              aria-hidden="true"
+                            >
+                              {initials(author)}
                             </div>
-                            <p className="message__text">{message.content}</p>
-                          </div>
-                        </article>
-                      );
-                    })
+                            <div className="message__body">
+                              <div className="message__meta">
+                                <span className="message__author">
+                                  {author}
+                                </span>
+                                <time dateTime={message.createdAt}>
+                                  {formatTime(message.createdAt)}
+                                </time>
+                              </div>
+                              <p className="message__text">{message.content}</p>
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </>
                   )}
                 </div>
 
