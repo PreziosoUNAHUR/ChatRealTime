@@ -1,10 +1,9 @@
 import { Request, Response } from 'express';
-import { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
+import { prisma } from '../lib/prisma';
 import { generateToken } from '../utils/jwt';
-
-const prisma = new PrismaClient();
 
 const SALT_ROUNDS = 10;
 const MIN_PASSWORD_LENGTH = 8;
@@ -15,26 +14,25 @@ const emailSchema = z
   .toLowerCase()
   .email('A valid email is required');
 
-const registerSchema = z
-  .strictObject({
-    email: emailSchema,
-    password: z
-      .string({
-        error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters`,
-      })
-      .min(
-        MIN_PASSWORD_LENGTH,
-        `Password must be at least ${MIN_PASSWORD_LENGTH} characters`,
-      ),
-  });
+const registerSchema = z.strictObject({
+  email: emailSchema,
+  password: z
+    .string({
+      error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters`,
+    })
+    .min(
+      MIN_PASSWORD_LENGTH,
+      `Password must be at least ${MIN_PASSWORD_LENGTH} characters`,
+    )
+    .max(128, 'Password cannot exceed 128 characters'),
+});
 
-const loginSchema = z
-  .strictObject({
-    email: emailSchema,
-    password: z
-      .string({ error: 'Email and password are required' })
-      .min(1, 'Email and password are required'),
-  });
+const loginSchema = z.strictObject({
+  email: emailSchema,
+  password: z
+    .string({ error: 'Email and password are required' })
+    .min(1, 'Email and password are required'),
+});
 
 const formatValidationError = (
   error: z.ZodError,

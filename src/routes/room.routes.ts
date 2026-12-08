@@ -1,23 +1,35 @@
 import { Router } from 'express';
-import rateLimit from 'express-rate-limit';
-import { createRoom, deleteRoom, getRooms } from '../controllers/room.controller';
+import {
+  addRoomMember,
+  createRoom,
+  deleteRoom,
+  getRooms,
+  removeRoomMember,
+} from '../controllers/room.controller';
 import { verifyToken } from '../middlewares/auth.middleware';
+import { createLimiter } from '../middlewares/rate-limit.middleware';
 
-const roomRouter = Router();
+export interface RoomRouterOptions {
+  createRoomWindowMs?: number;
+  createRoomMax?: number;
+}
 
-// Crear salas es una acción sensible: 1 petición por minuto por IP.
-const createRoomLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  limit: 1,
-  standardHeaders: 'draft-8',
-  legacyHeaders: false,
-  message: {
+export const createRoomRouter = (options: RoomRouterOptions = {}): Router => {
+  const roomRouter = Router();
+
+  const createRoomLimiter = createLimiter({
+    windowMs: options.createRoomWindowMs ?? 60 * 1000,
+    limit: options.createRoomMax ?? 10,
     message: 'Too many room creation attempts. Please wait a minute and try again.',
-  },
-});
+  });
 
-roomRouter.get('/', verifyToken, getRooms);
-roomRouter.post('/', verifyToken, createRoomLimiter, createRoom);
-roomRouter.delete('/:id', verifyToken, deleteRoom);
+  roomRouter.get('/', verifyToken, getRooms);
+  roomRouter.post('/', verifyToken, createRoomLimiter, createRoom);
+  roomRouter.delete('/:id', verifyToken, deleteRoom);
+  roomRouter.post('/:roomId/members', verifyToken, addRoomMember);
+  roomRouter.delete('/:roomId/members/:userId', verifyToken, removeRoomMember);
 
-export default roomRouter;
+  return roomRouter;
+};
+
+export default createRoomRouter();
