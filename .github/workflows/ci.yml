@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, "feat/**"]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-verify-and-test:
+    name: Backend Typecheck, Prisma & Integration Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci_password
+          POSTGRES_DB: chatrealtime_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d chatrealtime_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://postgres:postgres_ci_password@localhost:5432/chatrealtime_test?schema=public
+      JWT_SECRET: ci-integration-test-secret-minimum-32-characters-long
+      CORS_ORIGIN: http://localhost:5173
+      LOG_LEVEL: silent
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install backend dependencies
+        run: npm ci
+
+      - name: Validate Prisma schema
+        run: npx prisma validate
+
+      - name: Generate Prisma Client
+        run: npx prisma generate
+
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Compile backend build
+        run: npm run build
+
+      - name: Apply Prisma migrations to PostgreSQL service
+        run: npx prisma migrate deploy
+
+      - name: Run REST & Socket.IO integration tests
+        run: npm run test:integration
+
+  frontend-verify:
+    name: Frontend Typecheck, Lint & Build
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: client
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Run frontend linter (oxlint)
+        run: npm run lint
+
+      - name: Build frontend bundle
+        run: npm run build
+
+  docker-build:
+    name: Production Docker Image Check
+    runs-on: ubuntu-latest
+    needs: [backend-verify-and-test, frontend-verify]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Build production multi-stage Docker image
+        run: docker build --tag chatrealtime-server:ci .
